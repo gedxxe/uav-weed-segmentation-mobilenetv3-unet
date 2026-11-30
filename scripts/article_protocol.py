@@ -156,6 +156,8 @@ def main():
                 spatial_reviewed=args.spatial_reviewed)
     plan_path = folder / "plan.json"
     if args.stage == "prepare":
+        if any((runs / t["run_id"]).exists() for t in plan["models"]):
+            raise FileExistsError("Run IDs already exist; choose a fresh experiment ID")
         if plan_path.exists():
             raise FileExistsError("Experiment already prepared; use a new ID for changes")
         if not manifest.exists():
@@ -178,6 +180,19 @@ def main():
     if saved["git_commit"] != subprocess.check_output(["git","rev-parse","HEAD"], cwd=ROOT, text=True).strip():
         raise ValueError("Code commit changed; use a new experiment ID")
     freeze = folder / "frozen_checkpoints.json"
+    if args.stage in {"train", "evaluate", "benchmark"}:
+        import torch
+        if not torch.cuda.is_available():
+            raise RuntimeError("CUDA GPU required; verify the local environment first")
+    # Recheck raw files against the locked audit, without using labels for selection.
+    from scripts.research_data import paired_sources
+    original = read_json(folder / "dataset_audit.json")["sources"]
+    current = {(subset, source): (digest(image), digest(mask))
+               for subset in ("trainval", "test", "test_different_bbch")
+               for source, image, mask in paired_sources(ROOT / "data" / subset)}
+    expected = {(r["subset"], r["source"]): (r["image_sha256"], r["mask_sha256"]) for r in original}
+    if current != expected:
+        raise ValueError("Raw dataset changed since preparation")
     if args.stage == "train":
         if freeze.exists():
             raise ValueError("Frozen experiment cannot be retrained; create a new ID")
@@ -207,7 +222,12 @@ def main():
         for t in saved["models"]:
             rid = t["run_id"]
             path = ROOT / read_json(runs / rid / "final_summary.json")["checkpoint"]
-            checkpoints[rid] = dict(path=str(path.relative_to(ROOT)), sha256=digest(path))
+            import optuna
+            study = optuna.load_study(study_name=rid, storage=f"sqlite:///{(runs / rid / 'optuna.db').resolve().as_posix()}")
+            completed = sum(t.state == optuna.trial.TrialState.COMPLETE for t in study.trials)
+            if completed != args.trials:
+                raise ValueError(f"{rid}: expected {args.trials} completed trials, found {completed}; investigate interrupted trials before freezing")
+            checkpoints[rid] = dict(path=str(path.relative_to(ROOT)), sha256=digest(path), completed_trials=completed)
         write_json(freeze, checkpoints)
         return
     frozen = read_json(freeze)
@@ -222,7 +242,7 @@ def main():
                 out = runs / rid
                 run("predict_testset.py", info["path"], subset, "--root_path", ROOT,
                     "--batch_size", args.batch_size, "--num_workers", 0, "--device", "cuda",
-                    "--model_name", rid, "--output_dir", out / "predictions" / subset,
+                    "--seed", args.seed, "--model_name", rid, "--output_dir", out / "predictions" / subset,
                     "--report_dir", out / "reports" / subset)
             run("scripts/research_results.py", *root_args(), "--runs", *frozen, "--subset", subset)
             import shutil
